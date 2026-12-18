@@ -31,8 +31,6 @@ public partial class Message
 
     // Not stored in the database:
     public int Hash { get; }
-    public Dictionary<Guid, float?> Height { get; } = new();
-    public Dictionary<Guid, bool> IsVisible { get; } = new();
 
     public Message(ulong receiver, ulong contentId, ulong accountId, ChatCode code, List<Chunk> sender, List<Chunk> content, SeString senderSource, SeString contentSource)
     {

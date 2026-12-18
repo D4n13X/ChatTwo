@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+﻿using System.Runtime.CompilerServices;
 using System.Globalization;
 using System.Numerics;
 using ChatTwo.Code;
@@ -28,7 +28,8 @@ public partial class ChatLog : Window, IChatWindow
     public readonly InputHandler InputHandler;
 
     public bool TellSpecial;
-    private readonly Stopwatch LastResize = new();
+    private readonly ConditionalWeakTable<Tab.MessageList, ChatRows> Layouts = new();
+    private static readonly CultureInfo Clock24 = CultureInfo.CreateSpecificCulture("de-DE");
 
     // Used to detect channel changes for the webinterface
     public Chunk[] PreviousChannel = [];
@@ -354,12 +355,8 @@ public partial class ChatLog : Window, IChatWindow
         Position = null;
 
         var currentSize = ImGui.GetWindowSize();
-        var resized = LastWindowSize != currentSize;
         LastWindowSize = currentSize;
         LastWindowPos = ImGui.GetWindowPos();
-
-        if (resized)
-            LastResize.Restart();
 
         LastViewport = ImGui.GetWindowViewport().Handle;
         WasDocked = ImGui.IsWindowDocked();
@@ -623,9 +620,12 @@ public partial class ChatLog : Window, IChatWindow
         var compact = Plugin.Config.MoreCompactPretty;
         var oldItemSpacing = ImGui.GetStyle().ItemSpacing;
         var oldCellPadding = ImGui.GetStyle().CellPadding;
+        // ImGui snaps each row to pixels. Fractional padding accumulates differently
+        // on a single tall placeholder than on many separate rows.
+        var rowPadding = compact ? 0f : MathF.Round(oldCellPadding.Y);
 
         using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, Vector2.Zero))
-        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, oldCellPadding with { Y = 0 }, compact))
+        using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, oldCellPadding with { Y = rowPadding }))
         {
             using var table = ImRaii.Table("timestamp-table", 2, ImGuiTableFlags.PreciseWidths);
             if (!table.Success)
@@ -634,13 +634,13 @@ public partial class ChatLog : Window, IChatWindow
             ImGui.TableSetupColumn("timestamps", ImGuiTableColumnFlags.WidthFixed);
             ImGui.TableSetupColumn("messages", ImGuiTableColumnFlags.WidthStretch);
 
-            DrawMessages(tab, handler, true, compact, oldCellPadding.Y);
+            DrawMessages(tab, handler, true, rowPadding);
 
             using (ImRaii.PushStyle(ImGuiStyleVar.ItemSpacing, oldItemSpacing))
             using (ImRaii.PushStyle(ImGuiStyleVar.CellPadding, oldCellPadding))
             {
                 // Custom styles can have cellPadding that go above 4, which GetScrollY isn't respecting
-                var cellPaddingOffset = !compact && oldCellPadding.Y > 4f ? oldCellPadding.Y - 4f : 0f;
+                var cellPaddingOffset = rowPadding > 4f ? rowPadding - 4f : 0f;
                 if (switchedTab || ImGui.GetScrollY() + cellPaddingOffset >= ImGui.GetScrollMaxY())
                     ImGui.SetScrollHereY(1f);
 
@@ -649,120 +649,56 @@ public partial class ChatLog : Window, IChatWindow
         }
     }
 
-    private void DrawMessages(Tab tab, PayloadHandler handler, bool isTable, bool moreCompact = false, float oldCellPaddingY = 0)
+    private unsafe void DrawMessages(Tab tab, PayloadHandler handler, bool isTable, float rowPadding = 0)
     {
         try
         {
-            // This may produce ApplicationException which is catched below.
-            using var messages = tab.Messages.GetReadOnly(3);
+            var source = tab.Messages;
+            using var messages = source.GetReadOnly(3);
+            var rows = Layouts.GetValue(source, static _ => new ChatRows());
+            var padding = rowPadding * 2;
+            var key = new ChatRows.Layout(ImGui.GetWindowWidth(), ImGui.GetFontSize(),
+                (nint)ImGui.GetFont().Handle, padding, isTable, tab.DisplayTimestamp,
+                Plugin.Config.Use24HourClock, Plugin.Config.ShowEmotes, PlayerUtil.ScreenshotMode,
+                Plugin.Config.CollapseDuplicateMessages);
+            rows.Prepare(messages, source.Revision, Plugin.Config.MaxLinesToRender, key, Environment.TickCount64);
 
-            var reset = false;
-            if (LastResize is { IsRunning: true, Elapsed.TotalSeconds: > 0.25 })
-            {
-                LastResize.Stop();
-                LastResize.Reset();
-                reset = true;
-            }
-
-            var lastPosY = ImGui.GetCursorPosY();
+            var windowY = ImGui.GetWindowPos().Y;
+            var top = windowY - key.FontSize;
+            var bottom = windowY + ImGui.GetWindowHeight() + key.FontSize;
             var lastTimestamp = string.Empty;
-            int? lastMessageHash = null;
-            var sameCount = 0;
-
-            var maxLines = Plugin.Config.MaxLinesToRender;
-            var startLine = messages.Count > maxLines ? messages.Count - maxLines : 0;
-            for (var i = startLine; i < messages.Count; i++)
+            float lastY = 0;
+            int previous = -1;
+            for (int i = 0; i < rows.Count; i++)
             {
-                var message = messages[i];
-                if (reset)
-                {
-                    message.Height[tab.Identifier] = null;
-                    message.IsVisible[tab.Identifier] = false;
-                }
-
-                if (Plugin.Config.CollapseDuplicateMessages)
-                {
-                    var messageHash = message.Hash;
-                    var same = lastMessageHash == messageHash;
-                    if (same)
-                    {
-                        sameCount += 1;
-                        message.IsVisible[tab.Identifier] = false;
-                        if (i != messages.Count - 1)
-                            continue;
-                    }
-
-                    if (sameCount > 0)
-                    {
-                        ImGui.SameLine();
-                        InputHandler.ChunkHandler.DrawChunks(
-                            [new TextChunk(ChunkSource.None, null, $" ({sameCount + 1}x)") { FallbackColor = ChatType.System, Italic = true }],
-                            true,
-                            handler,
-                            ImGui.GetContentRegionAvail().X
-                        );
-                        sameCount = 0;
-                    }
-
-                    lastMessageHash = messageHash;
-                    if (same && i == messages.Count - 1)
-                        continue;
-                }
-
-                // go to next row
                 if (isTable)
                     ImGui.TableNextColumn();
 
-                // Set the height of the previous message. `lastPosY` is set to
-                // the top of the previous message, and the current cursor is at
-                // the top of the current message.
-                if (i > 0)
+                // Measure the previous logical row, including a duplicate badge
+                // and table padding, at the beginning of the next row.
+                float y = ImGui.GetCursorScreenPos().Y;
+                if (previous >= 0 && y > lastY)
+                    rows.SetHeight(previous, y - lastY);
+
+                int next = rows.Skip(i, y, top, bottom, out float gap);
+                if (next > i)
                 {
-                    var prevMessage = messages[i - 1];
-                    prevMessage.Height.TryGetValue(tab.Identifier, out var prevHeight);
-                    if (prevHeight == null || (prevMessage.IsVisible.TryGetValue(tab.Identifier, out var prevVisible) && prevVisible))
-                    {
-                        var newHeight = ImGui.GetCursorPosY() - lastPosY;
-
-                        // Remove the padding from the bottom of the previous row and the top of the current row.
-                        if (isTable && !moreCompact)
-                            newHeight -= oldCellPaddingY * 2;
-
-                        if (newHeight != 0)
-                            prevMessage.Height[tab.Identifier] = newHeight;
-                    }
-                }
-                lastPosY = ImGui.GetCursorPosY();
-
-                // message has rendered once
-                // message isn't visible, so render dummy
-                message.Height.TryGetValue(tab.Identifier, out var height);
-                message.IsVisible.TryGetValue(tab.Identifier, out var visible);
-                if (height != null && !visible)
-                {
-                    var beforeDummy = ImGui.GetCursorPos();
-
-                    // skip to the message column for vis test
                     if (isTable)
                         ImGui.TableNextColumn();
-
-                    ImGui.Dummy(new Vector2(10f, height.Value));
-
-                    var nowVisible = ImGui.IsItemVisible();
-                    if (!nowVisible)
-                        continue;
-
-                    if (isTable)
-                        ImGui.TableSetColumnIndex(0);
-
-                    ImGui.SetCursorPos(beforeDummy);
-                    message.IsVisible[tab.Identifier] = nowVisible;
+                    // A table applies one pair of paddings to the placeholder.
+                    ImGui.Dummy(new Vector2(10f, MathF.Max(0, gap - padding)));
+                    previous = -1;
+                    i = next - 1;
+                    continue;
                 }
 
+                previous = i;
+                lastY = y;
+                var message = rows[i].Message;
                 if (tab.DisplayTimestamp)
                 {
                     var localTime = message.Date.ToLocalTime();
-                    var timestamp = localTime.ToString("t", !Plugin.Config.Use24HourClock ? null : CultureInfo.CreateSpecificCulture("de-DE"));
+                    var timestamp = localTime.ToString("t", !Plugin.Config.Use24HourClock ? null : Clock24);
                     if (isTable)
                     {
                         if (!Plugin.Config.HideSameTimestamps || timestamp != lastTimestamp)
@@ -801,16 +737,22 @@ public partial class ChatLog : Window, IChatWindow
                     ImGui.SameLine();
                 }
 
-                // We need to draw something otherwise the item visibility check below won't work.
+                // Empty messages still need a measurable line.
                 if (message.Content.Count == 0)
                     InputHandler.ChunkHandler.DrawChunks([new TextChunk(ChunkSource.Content, null, " ")], true, handler, lineWidth);
                 else
                     InputHandler.ChunkHandler.DrawChunks(message.Content, true, handler, lineWidth);
 
-                message.IsVisible[tab.Identifier] = ImGui.IsItemVisible();
+                if (rows[i].Copies > 1)
+                {
+                    ImGui.SameLine();
+                    InputHandler.ChunkHandler.DrawChunks(
+                        [new TextChunk(ChunkSource.None, null, $" ({rows[i].Copies}x)") { FallbackColor = ChatType.System, Italic = true }],
+                        true, handler, ImGui.GetContentRegionAvail().X);
+                }
             }
         }
-        catch (ApplicationException)
+        catch (TimeoutException)
         {
             // We couldn't get a reader lock on messages within 3ms, so
             // don't draw anything (and don't log a warning either).

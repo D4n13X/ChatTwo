@@ -367,6 +367,7 @@ public class Tab
         private readonly SemaphoreSlim LockSlim = new(1, 1);
 
         private readonly List<Message> Messages;
+        internal long Revision { get; private set; }
         private readonly HashSet<Guid> TrackedMessageIds;
 
         public MessageList()
@@ -418,6 +419,7 @@ public class Tab
                 return;
 
             Messages.Add(message);
+            Revision++;
             TrackedMessageIds.Add(message.Id);
         }
 
@@ -427,6 +429,7 @@ public class Tab
             try
             {
                 Messages.Clear();
+                Revision++;
                 TrackedMessageIds.Clear();
             }
             finally
@@ -438,6 +441,7 @@ public class Tab
         private void SortLocked()
         {
             Messages.Sort((a, b) => a.Date.CompareTo(b.Date));
+            Revision++;
         }
 
         private void PruneMaxLocked(int max)
@@ -446,6 +450,7 @@ public class Tab
             {
                 TrackedMessageIds.Remove(Messages[0].Id);
                 Messages.RemoveAt(0);
+                Revision++;
             }
         }
 
@@ -454,7 +459,8 @@ public class Tab
         /// </summary>
         public async Task<Message[]> GetCopy(int millisecondsTimeout = -1)
         {
-            await LockSlim.WaitAsync(millisecondsTimeout);
+            if (!await LockSlim.WaitAsync(millisecondsTimeout))
+                throw new TimeoutException("Timed out acquiring the chat message list.");
             try
             {
                 return Messages.ToArray();
@@ -471,7 +477,8 @@ public class Tab
         /// </summary>
         public RLockedMessageList GetReadOnly(int millisecondsTimeout = -1)
         {
-            LockSlim.Wait(millisecondsTimeout);
+            if (!LockSlim.Wait(millisecondsTimeout))
+                throw new TimeoutException("Timed out acquiring the chat message list.");
             return new RLockedMessageList(LockSlim, Messages);
         }
 
